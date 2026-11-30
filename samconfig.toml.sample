@@ -1,0 +1,24 @@
+# Sample SAM deploy configuration.
+#
+# Copy this to `samconfig.toml` and fill in your own values, or just run
+# `sam deploy --guided` and SAM will generate samconfig.toml for you.
+#
+# NOTE: the real samconfig.toml is gitignored because it typically contains a
+# QuickSight user ARN that includes your account id.
+
+version = 0.1
+
+[default.deploy.parameters]
+stack_name = "KMSGovernance"
+resolve_s3 = true
+s3_prefix = "KMSGovernance"
+region = "<YOUR_REGION>"                       # e.g. eu-west-2
+confirm_changeset = true
+capabilities = "CAPABILITY_NAMED_IAM CAPABILITY_IAM CAPABILITY_AUTO_EXPAND"
+parameter_overrides = "DeploymentType=\"org\" DeployKMSAnalytics=\"y\" pS3BucketPrefix=\"kms-insights\" pQuickSightUserNameArn=\"arn:aws:quicksight:<YOUR_REGION>:<YOUR_ACCOUNT_ID>:user/default/<YOUR_QUICKSIGHT_USER>\" pRegionsToScan=\"us-east-1,eu-west-1,eu-west-2\""
+image_repositories = []
+
+# DeploymentType options:
+#   "org"                        - scan the whole AWS Organization
+#   "local"                      - scan only this account
+#   "111111111111,222222222222"  - comma-separated list of account ids

@@ -1,5 +1,5 @@
 {
-  "Comment": "A description of my state machine",
+  "Comment": "Collect KMS key, policy, grant and last-usage data from every in-scope account and region, then refresh the QuickSight SPICE datasets so the dashboard reflects the new data.",
   "StartAt": "Lambda Invoke - Gen Account List",
   "States": {
     "Lambda Invoke - Gen Account List": {
@@ -70,7 +70,75 @@
         }
       },
       "MaxConcurrency": 10,
-      "End": true
+      "Next": "Refresh SPICE - KMS insights"
+    },
+    "Refresh SPICE - KMS insights": {
+      "Comment": "Datasets are SPICE, so collected data is not visible on the dashboard until an ingestion runs. Triggering it here makes the refresh a consequence of data arriving rather than a clock guess. Failures are caught, not fatal: the datasets do not exist when DeployKMSAnalytics=n, and an ingestion may already be in flight.",
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:quicksight:createIngestion",
+      "Parameters": {
+        "AwsAccountId": "${AwsAccountId}",
+        "DataSetId": "${InsightsDataSetId}",
+        "IngestionId.$": "States.Format('sfn-{}', States.UUID())"
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "QuickSight.ThrottlingException",
+            "QuickSight.ConcurrentUpdatingException",
+            "QuickSight.LimitExceededException"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": null,
+          "Next": "Refresh SPICE - KMS grants"
+        }
+      ],
+      "Next": "Refresh SPICE - KMS grants"
+    },
+    "Refresh SPICE - KMS grants": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::aws-sdk:quicksight:createIngestion",
+      "Parameters": {
+        "AwsAccountId": "${AwsAccountId}",
+        "DataSetId": "${GrantsDataSetId}",
+        "IngestionId.$": "States.Format('sfn-{}', States.UUID())"
+      },
+      "ResultPath": null,
+      "Retry": [
+        {
+          "ErrorEquals": [
+            "QuickSight.ThrottlingException",
+            "QuickSight.ConcurrentUpdatingException",
+            "QuickSight.LimitExceededException"
+          ],
+          "IntervalSeconds": 30,
+          "MaxAttempts": 3,
+          "BackoffRate": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": [
+            "States.ALL"
+          ],
+          "ResultPath": null,
+          "Next": "Collection complete"
+        }
+      ],
+      "Next": "Collection complete"
+    },
+    "Collection complete": {
+      "Type": "Succeed"
     }
   }
 }

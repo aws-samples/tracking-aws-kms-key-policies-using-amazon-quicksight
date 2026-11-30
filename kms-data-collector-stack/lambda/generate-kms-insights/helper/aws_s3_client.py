@@ -15,6 +15,10 @@ class S3Client:
 
     def upload_data(self, data: list, file_path: str, file_name: str, max_retries=3):
         """Upload data to S3 with retry mechanism"""
+        if not data:
+            logger.info(f"No data to upload for {file_path}{file_name}")
+            return
+        
         s3_key = file_path + file_name
         compressed_data = self._compress_data(data)
 

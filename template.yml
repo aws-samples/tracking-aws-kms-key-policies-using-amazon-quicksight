@@ -40,10 +40,83 @@ Parameters:
     Description: Enter the arn of the QuickSight Username.
     Type: String
 
+  pLakeFormationEnabled:
+    Type: String
+    AllowedValues:
+      - 'y'
+      - 'n'
+    Default: 'n'
+    Description: >
+      Set to 'y' if this account uses AWS Lake Formation to govern the Glue Data
+      Catalog. Creates Lake Formation grants so QuickSight/Athena can read the
+      KMS Insights tables. Requires the deployer to be a Lake Formation admin.
+
+  pResolveAccountNames:
+    Type: String
+    AllowedValues:
+      - 'y'
+      - 'n'
+    Default: 'n'
+    Description: >
+      Set to 'y' to resolve friendly account names from AWS Organizations so the
+      dashboard's Account Name shows names instead of raw account numbers.
+      Requires the governance account to be able to call AWS Organizations.
+
   pRegionsToScan:
     Type: CommaDelimitedList
     Default: "us-east-1"
     Description: "List of regions separated by comma (,) without a space"
+
+  pDataRetentionInDays:
+    Type: Number
+    Default: 730
+    MinValue: 1
+    MaxValue: 3653
+    Description: >
+      How many days of collected KMS history to keep in the data S3 bucket.
+      This bounds how far back the QuickSight tabs can look. Default 730 (2
+      years). Lowering it permanently deletes older data; raising it cannot
+      recover data that has already been expired.
+
+  pLambdaLogLevel:
+    Type: String
+    Default: INFO
+    AllowedValues: [DEBUG, INFO, WARNING, ERROR, CRITICAL]
+    Description: >
+      Log level for the collector Lambda functions. DEBUG also logs the per-key
+      API calls, which is what identifies why an individual key reports No Access
+      or Not Supported. It adds roughly one extra log line per key per region per
+      run, so it is a diagnostic setting rather than a steady state.
+
+  pStateMachineLogLevel:
+    Type: String
+    Default: ERROR
+    AllowedValues: [ALL, ERROR, FATAL, OFF]
+    Description: >
+      Log level for the collector state machine. ERROR records only failures, so a
+      run that succeeds overall while one account or region returns nothing leaves
+      no trace of which one. ALL records every state transition and makes that
+      diagnosable. OFF disables execution logging.
+
+  pSpiceRefreshHour:
+    Type: String
+    Default: "02"
+    AllowedPattern: ^([01][0-9]|2[0-3])$
+    ConstraintDescription: Must be a two-digit hour, 00-23.
+    Description: >
+      UTC hour for the daily SPICE refresh of the QuickSight datasets. Must be after
+      pEventBridgeTriggerHour (the collection hour) or the dashboard will serve the
+      previous day's data.
+
+  pDashboardVersion:
+    Type: String
+    Default: "1"
+    Description: >
+      Bump this (e.g. 1 -> 2) when the QuickSight analysis definition changes and you
+      want the published dashboard refreshed. The QuickSight Template/Dashboard
+      resources are snapshot-based and expose no property that changes when the
+      analysis Definition changes, so without bumping this CloudFormation sees no diff
+      and the dashboard stays on the previous snapshot.
 
 Conditions:
   ShouldDeployKMSAnalytics: !Equals 
@@ -60,6 +133,10 @@ Resources:
         pS3BucketPrefix: !Ref pS3BucketPrefix
         pRegionsToScan: !Join [",", !Ref pRegionsToScan]
         DeploymentType: !Ref DeploymentType
+        pResolveAccountNames: !Ref pResolveAccountNames
+        pDataRetentionInDays: !Ref pDataRetentionInDays
+        pLambdaLogLevel: !Ref pLambdaLogLevel
+        pStateMachineLogLevel: !Ref pStateMachineLogLevel
 
   KMSAnalytics:
     Type: AWS::Serverless::Application
@@ -68,5 +145,8 @@ Resources:
       Location: kms-analytics-stack/kms-insights-analytics-template.yml
       Parameters:
         pQuickSightUserNameArn: !Ref pQuickSightUserNameArn
+        pLakeFormationEnabled: !Ref pLakeFormationEnabled
         pS3BucketPrefix: !Ref pS3BucketPrefix
         pS3BucketLogBucketName: !GetAtt KMSDataCollector.Outputs.S3LogBucketName
+        pDashboardVersion: !Ref pDashboardVersion
+        pSpiceRefreshHour: !Ref pSpiceRefreshHour

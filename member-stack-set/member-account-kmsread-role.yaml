@@ -4,30 +4,29 @@
 # This template creates the IAM Role that the KMS Read Lambda will assume.
 
 AWSTemplateFormatVersion: '2010-09-09'
-Description: "KMS Keys"
+Description: "Deploys an IAM role which will be assumed by KMS insights Lambda function of the KMS Governance account for KMS key policy insights"
 Parameters:
-  KMSReadLambdaAccount:
-    Description: AWS Account number where the KMS Read Lambda is deployed
+  IAMRoleName:
+    Description: IAM role name which will be used for cross-account KMS data access by the KMS insights Lambda function
+    Default: kms-insights-app-xa-reader
     Type: String
-  KMSReadRoleName:
-    Description: Name of the KMS Read Lambda IAM role. Needs to match KMSReadRole IAM Policy
-    Default: XA-KMSRead-Role
+  KMSGovernanceAccountId:
+    Description: Account ID of the KMS Governance account containing the KMS insights Lambda function
     Type: String
-  KMSReadLambdaRoleName:
-    Description: Name of the central AWS Lambda execution role which assumes the Read Lambda IAM role.
+  KMSGovernanceLambdaRoleName:
+    Description: The Lambda execution role name of the KMS Governance account
     Default: kms-insights/kms-insights-LambdaRoleListGetKMSdata
     Type: String
 
 Resources:
-  # KMS Read Lambda IAM Role
   KMSReadRole:
     Metadata:
       cfn_nag:
         rules_to_suppress:
           - id: W11
-            reason: "Short lived workshop.  More granular permissions not needed"
+            reason: "Wildcard required for KMS ListKeys/ListAliases operations"
           - id: W28
-            reason: "Short lived workshop.  Resources will not be replaced - only torn down and deleted."
+            reason: "Explicit naming required for cross-account role assumption"
     Type: 'AWS::IAM::Role'
     Properties:
       AssumeRolePolicyDocument: 
@@ -35,36 +34,40 @@ Resources:
         Statement: 
           - Effect: Allow
             Principal:
-              AWS: !Sub "arn:aws:iam::${KMSReadLambdaAccount}:root"
+              AWS: !Sub "arn:aws:iam::${KMSGovernanceAccountId}:root"
             Action: 
               sts:AssumeRole
             Condition:
               ArnLike:
-                aws:PrincipalArn: !Sub "arn:aws:iam::${KMSReadLambdaAccount}:role/${KMSReadLambdaRoleName}"
-      Description: This role allows the central KMS Policy Lambda to read the details of the KMS keys in the account
+                aws:PrincipalArn: !Sub "arn:aws:iam::${KMSGovernanceAccountId}:role/${KMSGovernanceLambdaRoleName}"
+      Description: This IAM role allows the Lambda function from the KMS Governance account to read the details of the KMS keys in the account
       Path: /
       Policies:
         - PolicyName: LambdaPolicy
           PolicyDocument: 
             Version: 2012-10-17
             Statement: 
-              - Effect: Allow
+              - Sid: KMSListPermissions
+                Effect: Allow
                 Action: 
                 - "kms:ListKeys"
                 - "kms:ListAliases"
+                # Account-scoped rather than key-scoped, so it cannot sit in the
+                # statement below. Reports the CloudHSM and external key stores
+                # backing any keys that live in one.
+                - "kms:DescribeCustomKeyStores"
                 Resource: "*"
-              - Effect: Allow
+              - Sid: KMSReadPermissions
+                Effect: Allow
                 Action:
                 - "kms:ListKeyPolicies"
                 - "kms:GetKeyPolicy"
                 - "kms:ListResourceTags"
                 - "kms:DescribeKey"
+                - "kms:ListGrants"
+                - "kms:GetKeyRotationStatus"
+                - "kms:ListKeyRotations"
+                - "kms:GetKeyLastUsage"
                 Resource: "arn:aws:kms:*:*:key/*"
-              - Sid: CloudTrailLookup
-                Effect: Allow
-                Action:
-                - cloudtrail:LookupEvents
-                Resource: '*'
-
-      RoleName: !Ref KMSReadRoleName
+      RoleName: !Ref IAMRoleName
 
