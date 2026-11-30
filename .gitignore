@@ -1,0 +1,11 @@
+# Local SAM deploy configs. They hold your account ids and QuickSight user ARN.
+# samconfig.toml.sample is the shareable template and stays tracked.
+samconfig.toml
+samconfig.*.toml
+# SAM build output
+.aws-sam/
+# Python bytecode
+__pycache__/
+*.pyc
+# OS cruft
+.DS_Store

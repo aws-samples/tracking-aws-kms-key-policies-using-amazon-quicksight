@@ -1,6 +1,6 @@
-# utils/logger.py
 import logging
-import os
+
+from config import Config
 
 def setup_logger():
     """Configure and return a logger with standardized formatting."""
@@ -10,7 +10,7 @@ def setup_logger():
     # Only add handlers if they haven't been added already
     if not logger.handlers:
         # Set logging level from environment variable or default to INFO
-        log_level = os.getenv('LOG_LEVEL', 'INFO').upper()
+        log_level = Config.LOG_LEVEL
         logger.setLevel(getattr(logging, log_level))
 
         # Create console handler

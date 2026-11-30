@@ -29,6 +29,7 @@ Metadata:
           - pCrossAccountIAMReadKMSRoleName
           - pRegionsToScan
           - pLogsRetentionInDays
+          - pDataRetentionInDays
           - pEventBridgeTriggerHour
           - pTagKey1
           - pTagValue1
@@ -40,6 +41,8 @@ Metadata:
         default: The AWS regions to collect KMS data from
       pLogsRetentionInDays:
         default: The number of day to retain the CloudWatch logs for the Step Functions
+      pDataRetentionInDays:
+        default: The number of days of collected KMS history to retain in S3
       pEventBridgeTriggerHour:
         default: The UTC hour of the day to trigger the start of the report generation
       pTagKey1:
@@ -51,10 +54,18 @@ Metadata:
 Parameters:
   DeploymentType:
     Type: String
-    AllowedValues:
-      - 'local'
-      - 'org'
-      - 'list'
+    Description: |
+      Provide deployment details in one of the following formats:
+      - "org": Use this, if you want to scan the entire AWS organization.
+      - "local": Use this, if you want to scan only the local account.
+      - Provide a comma-separated list of AWS account IDs, if you want to scan a list of accounts.
+    MinLength: 1
+    MaxLength: 1000
+    AllowedPattern: ^(org|local|([0-9]{12})(,([0-9]{12}))+)$
+    ConstraintDescription: |
+      - "org": To scan the entire AWS organization.
+      - "local": To scan only the local account.
+      - A comma-separated list of AWS account IDs to scan (e.g., 123456789012,987654321098).
 
   ##  The prefix of the S3 bucket to store the KMS Insights data and S3 access log data.
   pS3BucketPrefix:
@@ -62,11 +73,23 @@ Parameters:
     Description: The prefix of the S3 bucket to store the KMS Insights data and S3 access log data.
     Default: kms-insights
 
+  ## Whether to resolve friendly account names from AWS Organizations
+  pResolveAccountNames:
+    Type: String
+    AllowedValues: ['y', 'n']
+    Default: 'n'
+    Description: >
+      Set to 'y' to resolve friendly account names from AWS Organizations so the
+      dashboard's Account Name shows names instead of raw account numbers.
+      Requires the governance account to be able to call AWS Organizations
+      (management account or a delegated administrator). Defaults to 'n' (the
+      Account Name is set to the account number).
+
   ## The name of the IAM role in all accounts to grant cross account access for the lambda function to collect KMS data
   pCrossAccountIAMReadKMSRoleName:
     Type: String
     Description: The name of the IAM role in all accounts to grant cross account access for the lambda function to collect KMS data
-    Default: XA-KMSRead-Role
+    Default: kms-insights-app-xa-reader
 
   pRegionsToScan:
     Type: CommaDelimitedList
@@ -79,13 +102,48 @@ Parameters:
     Default: 90
     AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 150, 180, 365, 400, 545, 731, 1827, 3653]
 
+  ## Verbosity of the collector Lambda logs
+  pLambdaLogLevel:
+    Description: >
+      Log level for both collector Lambda functions. DEBUG additionally logs the
+      per-key API calls, which is what you want when diagnosing why a key reports
+      No Access or Not Supported, at the expense of roughly one log line per key per
+      region per run. INFO is the sensible steady state.
+    Type: String
+    Default: INFO
+    AllowedValues: [DEBUG, INFO, WARNING, ERROR, CRITICAL]
+
+  ## Verbosity of the Step Functions execution logs
+  pStateMachineLogLevel:
+    Description: >
+      Log level for the collector state machine. ERROR records only failures, so a
+      successful run leaves almost nothing behind and per-state detail is lost.
+      ALL records every state transition, which is what makes a partially
+      successful map iteration diagnosable. OFF disables execution logging.
+    Type: String
+    Default: ERROR
+    AllowedValues: [ALL, ERROR, FATAL, OFF]
+
+  ## How long to keep collected KMS history in the data bucket
+  pDataRetentionInDays:
+    Description: >
+      Specifies how many days of collected KMS history to retain in the data S3
+      bucket before it is expired by the bucket lifecycle rule. This bounds how far
+      back the QuickSight tabs can look. Default 730 (2 years). Note that lowering
+      this permanently deletes data older than the new value, and that raising it
+      cannot recover data already expired.
+    Type: Number
+    Default: 730
+    MinValue: 1
+    MaxValue: 3653
+
   ## The hour of the day (UTC) to trigger the data collection
   pEventBridgeTriggerHour:
     Description: Specifies the UTC hour of the day to trigger the KMS Insights State Machine to run.
     Type: Number
     MinValue: 0
     MaxValue: 23
-    Default: 09
+    Default: 00
 
   ##  Tag key and value
   pTagKey1:
@@ -108,11 +166,21 @@ Resources:
       DefinitionSubstitutions:
           rListOrgAccountsLambda: !GetAtt rListOrgAccountsLambda.Arn
           rGetKMSdataLambda: !GetAtt rGetKMSdataLambda.Arn
+          ##  Dataset ids are deterministic, so the collector can refresh them without a
+          ##  cross-stack reference to the (optional) analytics stack. When
+          ##  DeployKMSAnalytics=n they do not exist and the state machine's Catch
+          ##  handles the ResourceNotFoundException without failing the run.
+          ##  These two literals must stay in step with the DataSetId values in
+          ##  kms-analytics-stack/kms-insights-analytics-template.yml, which hardcodes
+          ##  them rather than deriving them from pS3BucketPrefix.
+          AwsAccountId: !Ref AWS::AccountId
+          InsightsDataSetId: !Sub "kms-insights-data-set-${AWS::AccountId}"
+          GrantsDataSetId: !Sub "kms-grants-data-set-${AWS::AccountId}"
       Logging:
         Destinations:
           - CloudWatchLogsLogGroup:
               LogGroupArn: !GetAtt rKMSInsightStateMachineLogGroup.Arn
-        Level: ERROR
+        Level: !Ref pStateMachineLogLevel
         IncludeExecutionData: true
       Role: !GetAtt StateMachineExecutionRole.Arn
 
@@ -141,6 +209,22 @@ Resources:
                 Action:
                   - lambda:InvokeFunction
                 Resource: !Sub 'arn:aws:lambda:${AWS::Region}:${AWS::AccountId}:function:${rGetKMSdataLambda}:*'
+              ##  Lets the final states trigger a SPICE refresh once collection has
+              ##  finished, so the dashboard reflects the new data without waiting for
+              ##  a scheduled refresh. Scoped to the two datasets this solution owns.
+              ##  NB: CreateIngestion authorises against the INGESTION sub-resource
+              ##  (dataset/<id>/ingestion/<ingestion-id>), not the dataset ARN. Granting
+              ##  only dataset/<id> yields AccessDeniedException naming the ingestion
+              ##  ARN. Both forms are listed so the permission is explicit either way.
+              - Sid: AllowQuickSightSpiceRefresh
+                Effect: Allow
+                Action:
+                  - quicksight:CreateIngestion
+                Resource:
+                  - !Sub 'arn:${AWS::Partition}:quicksight:${AWS::Region}:${AWS::AccountId}:dataset/kms-insights-data-set-${AWS::AccountId}'
+                  - !Sub 'arn:${AWS::Partition}:quicksight:${AWS::Region}:${AWS::AccountId}:dataset/kms-insights-data-set-${AWS::AccountId}/ingestion/*'
+                  - !Sub 'arn:${AWS::Partition}:quicksight:${AWS::Region}:${AWS::AccountId}:dataset/kms-grants-data-set-${AWS::AccountId}'
+                  - !Sub 'arn:${AWS::Partition}:quicksight:${AWS::Region}:${AWS::AccountId}:dataset/kms-grants-data-set-${AWS::AccountId}/ingestion/*'
               - Sid: AllowCloudWatch
                 Effect: Allow
                 Action: 
@@ -220,9 +304,9 @@ Resources:
       Environment:
         Variables:
           DEPLOYMENT_TYPE: !Ref DeploymentType
-          # TODO: Pass LOG_LEVEL as paramater
-          LOG_LEVEL: INFO
+          LOG_LEVEL: !Ref pLambdaLogLevel
           REGIONS_TO_SCAN: !Join [",", !Ref pRegionsToScan]
+          RESOLVE_ACCOUNT_NAMES: !Ref pResolveAccountNames
       Role: !GetAtt LambdaRoleListAWSOrgAccounts.Arn
 
   LambdaRoleListAWSOrgAccounts:
@@ -233,6 +317,7 @@ Resources:
           - id: W11
             reason: "Serverlesss implementation. Does not require to be deployed in a VPC."
     Properties:
+      RoleName: kms-insights-LambdaRoleListGetOrgAccounts
       ManagedPolicyArns:
         - "arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole"
       Path: /kms-insights/
@@ -252,7 +337,7 @@ Resources:
             Statement:
               - Effect: "Allow"
                 Action:
-                  - "organizations:Describe"
+                  - "organizations:Describe*"
                   - "organizations:List*"
                 Resource:
                   - "*"
@@ -281,10 +366,8 @@ Resources:
       Environment:
         Variables:
           S3_BUCKET: !Sub '${pS3BucketPrefix}-data-${AWS::AccountId}-${AWS::Region}'
-          # TODO: Pass KMS_READ_ROLE as paramater
-          KMS_READ_ROLE: XA-KMSRead-Role
-          # TODO: Pass LOG_LEVEL as paramater
-          LOG_LEVEL: INFO
+          KMS_READ_ROLE: kms-insights-app-xa-reader
+          LOG_LEVEL: !Ref pLambdaLogLevel
       Role: !GetAtt LambdaRoleListGetKMSdata.Arn
 
   LambdaRoleListGetKMSdata:
@@ -345,6 +428,11 @@ Resources:
 
   rQuickSightDataSourceRole:
     Type: AWS::IAM::Role
+    Metadata:
+      cfn_nag:
+        rules_to_suppress:
+          - id: W11
+            reason: "lakeformation:GetDataAccess and Athena metadata actions do not support resource-level permissions"
     Properties:
       RoleName: aws-quicksight-data-source-role
       Path: /
@@ -355,8 +443,92 @@ Resources:
             Effect: Allow
             Principal:
               Service: quicksight.amazonaws.com
-      ManagedPolicyArns:
-        - arn:aws:iam::aws:policy/AdministratorAccess
+      # Least-privilege: only what QuickSight needs to run Athena queries against
+      # the KMS Insights data. KMS access is granted via the KMS key policy
+      # ("Allow to read data" statement), so no kms:* is needed here (and adding
+      # it would create a circular dependency with the KMS key).
+      Policies:
+        - PolicyName: KMSInsightsQuickSightAthenaAccess
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: AthenaQueryExecution
+                Effect: Allow
+                Action:
+                  - athena:StartQueryExecution
+                  - athena:StopQueryExecution
+                  - athena:GetQueryExecution
+                  - athena:GetQueryResults
+                  - athena:GetQueryResultsStream
+                  - athena:GetWorkGroup
+                Resource: !Sub "arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:workgroup/kms_insights_athena_workgroup"
+              - Sid: AthenaCatalogMetadata
+                Effect: Allow
+                Action:
+                  - athena:GetDataCatalog
+                  - athena:ListDatabases
+                  - athena:GetDatabase
+                  - athena:GetTableMetadata
+                  - athena:ListTableMetadata
+                Resource: !Sub "arn:${AWS::Partition}:athena:${AWS::Region}:${AWS::AccountId}:datacatalog/AwsDataCatalog"
+              - Sid: GlueCatalogRead
+                Effect: Allow
+                Action:
+                  - glue:GetDatabase
+                  - glue:GetDatabases
+                  - glue:GetTable
+                  - glue:GetTables
+                  - glue:GetPartition
+                  - glue:GetPartitions
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:catalog"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:database/kms_insights_database"
+                  - !Sub "arn:${AWS::Partition}:glue:${AWS::Region}:${AWS::AccountId}:table/kms_insights_database/*"
+              - Sid: LakeFormationDataAccess
+                Effect: Allow
+                Action:
+                  - lakeformation:GetDataAccess
+                Resource: "*"
+              - Sid: ReadInsightsDataBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${pS3BucketPrefix}-data-${AWS::AccountId}-${AWS::Region}"
+                  - !Sub "arn:${AWS::Partition}:s3:::${pS3BucketPrefix}-data-${AWS::AccountId}-${AWS::Region}/*"
+              - Sid: AthenaQueryResultsBucket
+                Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:ListBucket
+                  - s3:GetBucketLocation
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:s3:::${pS3BucketPrefix}-athena-query-${AWS::AccountId}-${AWS::Region}"
+                  - !Sub "arn:${AWS::Partition}:s3:::${pS3BucketPrefix}-athena-query-${AWS::AccountId}-${AWS::Region}/*"
+
+  # KMS decrypt for the data-source role, kept in a SEPARATE IAM::Policy (not
+  # inline on the role) so the role does not reference the KMS key directly -
+  # that would create a circular dependency (the KMS key policy references this
+  # role). The key policy alone is not sufficient for the assumed-role session,
+  # so an IAM grant scoped to the key is required.
+  rQuickSightDataSourceRoleKMSPolicy:
+    Type: AWS::IAM::Policy
+    Properties:
+      PolicyName: KMSInsightsQuickSightKMSDecrypt
+      Roles:
+        - !Ref rQuickSightDataSourceRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action:
+              - kms:Decrypt
+              - kms:GenerateDataKey
+              - kms:DescribeKey
+            Resource: !GetAtt KMSKey.Arn
 
   #################
   #   AWS KMS     #
@@ -375,6 +547,7 @@ Resources:
             Principal:
               AWS: !Sub arn:${AWS::Partition}:iam::${AWS::AccountId}:root
             Action:
+              - kms:*
               - kms:Update*
               - kms:UntagResource
               - kms:TagResource
@@ -467,8 +640,10 @@ Resources:
             BucketKeyEnabled: true
       LifecycleConfiguration:
         Rules:
+          ##  Bounds how far back the QuickSight tabs can look. See
+          ##  pDataRetentionInDays -- raising it cannot recover already-expired data.
           - Status: Enabled
-            ExpirationInDays: 365
+            ExpirationInDays: !Ref pDataRetentionInDays
   s3BucketPolicy:
     Type: AWS::S3::BucketPolicy
     Properties:
